@@ -295,7 +295,9 @@ err:
 	return NULL;
 }
 
-int mettle_start(struct mettle *m)
+struct migrate_channel;
+
+static int mettle_start_common(struct mettle *m, const struct migrate_channel *channel)
 {
 	ev_signal sigint_w, sigterm_w;
 
@@ -310,6 +312,12 @@ int mettle_start(struct mettle *m)
 
 	tlv_register_stdapi(m);
 
+#ifdef METTLE_CAN_MIGRATE
+	/* The dispatcher and transport are initialized before the source exits.
+	 * Do not read its socket or passive URL until its final reply drains. */
+	if (channel && migrate_child_wait(channel) < 0)
+		return -1;
+#endif
 	c2_start(m->c2);
 
 	ev_async_start(m->loop, &eio_async_watcher);
@@ -318,3 +326,15 @@ int mettle_start(struct mettle *m)
 
 	return ev_run(m->loop, 0);
 }
+
+int mettle_start(struct mettle *m)
+{
+	return mettle_start_common(m, NULL);
+}
+
+#ifdef METTLE_CAN_MIGRATE
+int mettle_start_migration(struct mettle *m, const struct migrate_channel *channel)
+{
+	return mettle_start_common(m, channel);
+}
+#endif

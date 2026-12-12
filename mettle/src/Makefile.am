@@ -44,7 +44,16 @@ libmettle_la_SOURCES += ringbuf.c
 libmettle_la_SOURCES += sha1.c
 libmettle_la_SOURCES += tlv.c
 libmettle_la_SOURCES += stdapi/stdapi.c
+if HAVE_LINUX_MIGRATE
 libmettle_la_SOURCES += base_inject.c
+check_PROGRAMS = test-base-inject test-c2-drain test-transport-list
+test_base_inject_SOURCES = ../tests/test_base_inject.c
+test_c2_drain_SOURCES = ../tests/test_c2_drain.c
+test_c2_drain_LDADD = libmettle.la
+test_transport_list_SOURCES = ../tests/test_transport_list.c
+test_transport_list_LDADD = libmettle.la
+TESTS = test-base-inject test-c2-drain test-transport-list
+endif
 if HOST_WIN
 libmettle_la_SOURCES += console-unsupported.c
 libmettle_la_SOURCES += inet_ntop.c inet_pton.c

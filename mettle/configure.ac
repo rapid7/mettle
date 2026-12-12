@@ -69,6 +69,11 @@ AM_CONDITIONAL([HOST_APPLE],   [test x$HOST_OS = xios -o x$HOST_OS = xosx])
 AM_CONDITIONAL([HOST_LINUX],   [test x$HOST_OS = xlinux])
 AM_CONDITIONAL([HOST_WIN],     [test x$HOST_OS = xwin])
 
+case "$host_os:$host_cpu" in
+	linux*:x86_64|linux*:i?86) HAVE_LINUX_MIGRATE=yes ;;
+esac
+AM_CONDITIONAL([HAVE_LINUX_MIGRATE], [test x$HAVE_LINUX_MIGRATE = xyes])
+
 AM_CONDITIONAL([HAVE_REFLECT], [test x$HAVE_REFLECT = xyes])
 
 CHECK_LIBC_COMPAT

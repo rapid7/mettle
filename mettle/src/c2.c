@@ -22,7 +22,7 @@
 
 struct c2_transport {
 	struct c2_transport *prev, *next;
-	char *uri, *dest;
+	char *uri, *dest, *args;
 	struct c2 *c2;
 	struct c2_transport_type *type;
 	void *ctx;
@@ -56,13 +56,9 @@ struct c2 {
 	c2_data_cb write_cb;
 	c2_event_cb event_cb;
 	void *cb_arg;
+	c2_data_cb drain_cb;
+	void *drain_arg;
 };
-
-int c2_get_fd(struct c2 *c2)
-{
-	struct tcp_ctx *ctx = (struct tcp_ctx*)(c2_transport_get_ctx(c2->curr_transport));
-	return 1;
-}
 
 int
 c2_register_transport_type(struct c2 *c2, const char *proto,
@@ -117,17 +113,20 @@ c2_remove_transports(struct c2 *c2)
 			t->type->cbs.free(t);
 		}
 		c2_transport_config_free(t->config);
+		free(t->args);
 		free(t->uri);
 		free(t);
 	}
 	return 0;
 }
 
-struct c2_transport* c2_get_next_transport(struct c2_transport *t){
-	return t->next;
+struct c2_transport* c2_get_next_transport(struct c2_transport *t)
+{
+	return t ? t->next : NULL;
 }
 
-int c2_add_transport_uri(struct c2 *c2, const char *uri)
+static int c2_add_transport(struct c2 *c2, const char *uri,
+	struct c2_transport_config *config)
 {
 	struct c2_transport *t = NULL;
 	struct c2_transport_type *type = c2_find_transport_type(c2, uri);
@@ -141,9 +140,17 @@ int c2_add_transport_uri(struct c2 *c2, const char *uri)
 	}
 	t->c2 = c2;
 	t->type = type;
+	t->config = config;
 	t->uri = strdup(uri);
 	if (t->uri == NULL) {
 		goto err;
+	}
+	char *args = strchr(t->uri, '|');
+	if (args) {
+		*args++ = '\0';
+		t->args = strdup(args);
+		if (!t->args)
+			goto err;
 	}
 
 	/*
@@ -155,19 +162,31 @@ int c2_add_transport_uri(struct c2 *c2, const char *uri)
 	}
 	t->dest += 3;
 
-	if (t->type->cbs.init) {
-		t->type->cbs.init(t);
-	}
+	if (t->type->cbs.init && t->type->cbs.init(t) < 0)
+		goto err;
 
 	CDL_APPEND(c2->transports, t);
 
 	return 0;
 err:
 	if (t) {
+		free(t->args);
 		free(t->uri);
 		free(t);
 	}
 	return -1;
+}
+
+int c2_add_transport_uri(struct c2 *c2, const char *uri)
+{
+	/* Legacy CLI transports also need somewhere to retain PATCH_UUID. */
+	struct c2_transport_config *config = calloc(1, sizeof(*config));
+	if (!config)
+		return -1;
+	int rc = c2_add_transport(c2, uri, config);
+	if (rc < 0)
+		c2_transport_config_free(config);
+	return rc;
 }
 
 void c2_verb_config_free(struct c2_verb_config *vc)
@@ -212,13 +231,7 @@ struct c2_transport_config * c2_transport_get_config(struct c2_transport *t)
 int c2_add_transport_uri_config(struct c2 *c2, const char *uri,
 		struct c2_transport_config *config)
 {
-	int rc = c2_add_transport_uri(c2, uri);
-	if (rc == 0 && config) {
-		/* Find the last-added transport (tail of CDL) */
-		struct c2_transport *t = c2->transports->prev;
-		t->config = config;
-	}
-	return rc;
+	return c2_add_transport(c2, uri, config);
 }
 
 static struct c2_transport *
@@ -232,23 +245,54 @@ choose_next_transport(struct c2 *c2)
 	return c2->curr_transport;
 }
 
+static void notify_egress_drained(struct c2 *c2)
+{
+	if (c2->drain_cb && !c2_transport_egress_pending(c2)) {
+		c2_data_cb cb = c2->drain_cb;
+		void *arg = c2->drain_arg;
+		c2->drain_cb = NULL;
+		c2->drain_arg = NULL;
+		cb(c2, arg);
+	}
+}
+
 static void transport_tx(struct c2 *c2)
 {
 	struct c2_transport *t = c2->curr_transport;
-	if (t->type->cbs.egress) {
+	if (t && t->type->cbs.egress) {
 		t->type->cbs.egress(t, t->c2->egress);
 	}
+	notify_egress_drained(c2);
 }
 
 int c2_transport_egress_pending(struct c2 *c2)
 {
-	struct c2_transport *t = c2->curr_transport;
-
-	if (strcmp(c2_get_proto(t), "tcp") == 0 || strcmp(c2_get_proto(t), "fd") == 0) {
-		return 0;
+	struct c2_transport *t;
+	if (buffer_queue_len(c2->egress))
+		return 1;
+	CDL_FOREACH(c2->transports, t) {
+		if (t->type->cbs.egress_pending && t->type->cbs.egress_pending(t))
+			return 1;
 	}
+	return 0;
+}
 
-	return http_transport_egress_pending(t);
+void c2_when_egress_drained(struct c2 *c2, c2_data_cb cb, void *arg)
+{
+	c2->drain_cb = cb;
+	c2->drain_arg = arg;
+	notify_egress_drained(c2);
+}
+
+void c2_transport_egress_complete(struct c2_transport *t)
+{
+	notify_egress_drained(t->c2);
+}
+
+int c2_transport_get_socket_fd(struct c2_transport *t)
+{
+	return t && t->type->cbs.get_socket_fd ?
+		t->type->cbs.get_socket_fd(t) : -1;
 }
 
 ssize_t c2_read(struct c2 *c2, void *buf, size_t buflen)
@@ -288,6 +332,13 @@ void c2_transport_ingress_queue(struct c2_transport *t, struct buffer_queue *src
 	}
 }
 
+void c2_transport_requeue_egress(struct c2_transport *t, struct buffer_queue *src)
+{
+	/* Older unsent responses precede anything queued during failover. */
+	buffer_queue_move_all(src, t->c2->egress);
+	buffer_queue_move_all(t->c2->egress, src);
+}
+
 struct buffer_queue* c2_ingress_queue(struct c2 *c2)
 {
 	return c2->ingress;
@@ -325,11 +376,10 @@ transport_cb(struct ev_loop *loop, struct ev_timer *w, int revents)
 	}
 
 	if (c2->transport_state == c2_transport_state_unknown) {
-
+		c2->transport_state = c2_transport_state_starting;
 		if (t->type->cbs.start) {
 			t->type->cbs.start(t);
 		}
-		c2->transport_state = c2_transport_state_starting;
 
 	} if (c2->transport_state == c2_transport_state_unreachable) {
 		
@@ -342,17 +392,22 @@ transport_cb(struct ev_loop *loop, struct ev_timer *w, int revents)
 				t->type->cbs.stop(t);
 			}
 			t = c2->curr_transport;
+			c2->transport_state = c2_transport_state_starting;
 			if (t->type->cbs.start) {
 				t->type->cbs.start(t);
 			}
-			c2->transport_state = c2_transport_state_starting;
 		}
 	}
+	if (c2->transport_state == c2_transport_state_reachable &&
+		buffer_queue_len(c2->egress))
+		transport_tx(c2);
 }
 
 void
 c2_transport_reachable(struct c2_transport *t)
 {
+	if (t != t->c2->curr_transport)
+		return;
 	t->c2->transport_state = c2_transport_state_reachable;
 	if (t->c2->event_cb) {
 		t->c2->event_cb(t->c2, C2_REACHABLE, t->c2->cb_arg);
@@ -361,6 +416,8 @@ c2_transport_reachable(struct c2_transport *t)
 
 void c2_transport_unreachable(struct c2_transport *t)
 {
+	if (t != t->c2->curr_transport)
+		return;
 	t->c2->transport_state = c2_transport_state_unreachable;
 }
 
@@ -369,14 +426,16 @@ const char * c2_transport_uri(struct c2_transport *t)
 	return t->uri;
 }
 
-void c2_transport_set_uri(struct c2_transport *t, const char *uri)
+const char * c2_transport_ua(struct c2_transport *t)
 {
-	free(t->uri);
-	t->uri = strdup(uri);
-	t->dest = strstr(t->uri, "://");
-	if (t->dest) {
-		t->dest += 3;
-	}
+	if (t->type->cbs.get_user_agent)
+		return t->type->cbs.get_user_agent(t);
+	return t->config ? t->config->user_agent : NULL;
+}
+
+const char * c2_transport_args(struct c2_transport *t)
+{
+	return t->args;
 }
 
 const char * c2_transport_dest(struct c2_transport *t)
@@ -392,15 +451,6 @@ struct ev_loop * c2_transport_loop(struct c2_transport *t)
 void * c2_transport_get_ctx(struct c2_transport *t)
 {
 	return t->ctx;
-}
-
-struct c2_transport_type * c2_get_transport_type(struct c2_transport *t)
-{
-	return t->type;
-}
-
-char * c2_get_proto(struct c2_transport *t){
-	return t->type->proto;
 }
 
 void c2_transport_set_ctx(struct c2_transport *t, void *ctx)

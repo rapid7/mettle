@@ -5,6 +5,8 @@
  */
 
 #include <stdlib.h>
+#include <errno.h>
+#include <limits.h>
 
 #include "c2.h"
 #include "log.h"
@@ -17,12 +19,8 @@ struct tcp_ctx {
 };
 
 
-int c2_transport_get_socket_fd(struct c2_transport *t)
+static int tcp_transport_get_socket_fd(struct c2_transport *t)
 {
-
-	if (t == NULL || ( strcmp(c2_get_proto(t),"tcp") && strcmp(c2_get_proto(t),"fd") )) {
-		return -1;
-	}
 	struct tcp_ctx *ctx = (struct tcp_ctx *)c2_transport_get_ctx(t);
 	if (ctx == NULL || ctx->nc == NULL) {
 		return -1;
@@ -61,10 +59,15 @@ static void tcp_event_cb(struct bufferev *be, int event, void *arg)
 
 int fd_transport_init(struct c2_transport *t)
 {
-	int fd = strtol(c2_transport_dest(t), NULL, 10);
-	if (fd < 0) {
+	const char *dest = c2_transport_dest(t);
+	char *end;
+	errno = 0;
+	long value = strtol(dest, &end, 10);
+	if (errno || end == dest || *end || value < 0 || value > INT_MAX) {
+		errno = EINVAL;
 		return -1;
 	}
+	int fd = value;
 
 	struct tcp_ctx *ctx = calloc(1, sizeof *ctx);
 	if (ctx == NULL) {
@@ -77,7 +80,11 @@ int fd_transport_init(struct c2_transport *t)
 		return -1;
 	}
 
-	network_client_add_tcp_sock(ctx->nc, fd);
+	if (network_client_add_tcp_sock(ctx->nc, fd) < 0) {
+		network_client_free(ctx->nc);
+		free(ctx);
+		return -1;
+	}
 	network_client_set_retries(ctx->nc, 0);
 	network_client_set_cbs(ctx->nc, tcp_read_cb, NULL, tcp_event_cb, t);
 	ctx->first_packet = 1;
@@ -98,7 +105,11 @@ int tcp_transport_init(struct c2_transport *t)
 		return -1;
 	}
 
-	network_client_add_uri(ctx->nc, c2_transport_uri(t));
+	if (network_client_add_uri(ctx->nc, c2_transport_uri(t)) < 0) {
+		network_client_free(ctx->nc);
+		free(ctx);
+		return -1;
+	}
 	network_client_set_retries(ctx->nc, 0);
 	network_client_set_cbs(ctx->nc, tcp_read_cb, NULL, tcp_event_cb, t);
 	ctx->first_packet = 1;
@@ -110,16 +121,23 @@ void tcp_transport_start(struct c2_transport *t)
 {
 	struct tcp_ctx *ctx = c2_transport_get_ctx(t);
 	network_client_start(ctx->nc);
+	/* fd:// is connected during initialization, before C2 selects it. */
+	if (network_client_get_socket_fd(ctx->nc) >= 0)
+		c2_transport_reachable(t);
 }
 
 void tcp_transport_egress(struct c2_transport *t, struct buffer_queue *egress)
 {
 	struct tcp_ctx *ctx = c2_transport_get_ctx(t);
-	void *buf = NULL;
-	size_t buflen = buffer_queue_remove_all(egress, &buf);
-	if (buf) {
-		network_client_write(ctx->nc, buf, buflen);
-		free(buf);
+	char buf[16384];
+	size_t len;
+	while ((len = buffer_queue_copy(egress, buf, sizeof(buf))) > 0) {
+		ssize_t written = network_client_write(ctx->nc, buf, len);
+		if (written <= 0)
+			break;
+		buffer_queue_drain(egress, written);
+		if ((size_t)written < len)
+			break;
 	}
 }
 
@@ -143,6 +161,7 @@ void c2_register_tcp_transports(struct c2 *c2)
 		.init = tcp_transport_init,
 		.start = tcp_transport_start,
 		.egress = tcp_transport_egress,
+		.get_socket_fd = tcp_transport_get_socket_fd,
 		.stop = tcp_transport_stop,
 		.free = tcp_transport_free
 	};

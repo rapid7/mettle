@@ -86,8 +86,8 @@ void * buffer_queue_peek_msg(struct buffer_queue *q, size_t *len)
 	void *data = NULL;
 	if (q->head) {
 		struct buffer *buf = q->head;
-		data = buf->data;
-		*len = buf->len;
+		data = buf->data + buf->offset;
+		*len = buf->len - buf->offset;
 	}
 	return data;
 }
@@ -99,8 +99,10 @@ void * buffer_queue_remove_msg(struct buffer_queue *q, size_t *len)
 		struct buffer *buf = q->head;
 		LL_DELETE(q->head, buf);
 		data = buf->data;
-		*len = buf->len;
-		q->bytes -= buf->len;
+		*len = buf->len - buf->offset;
+		if (buf->offset)
+			memmove(data, buf->data + buf->offset, *len);
+		q->bytes -= *len;
 		free(buf);
 	}
 	return data;
@@ -184,11 +186,12 @@ ssize_t buffer_queue_move_all(struct buffer_queue *dst, struct buffer_queue *src
 	size_t moved = 0;
 	struct buffer *buf, *tmp;
 	LL_FOREACH_SAFE(src->head, buf, tmp) {
+		size_t bytes = buf->len - buf->offset;
 		LL_DELETE(src->head, buf);
-		src->bytes -= buf->len;
+		src->bytes -= bytes;
 		LL_APPEND(dst->head, buf);
-		dst->bytes += buf->len;
-		moved += buf->len;
+		dst->bytes += bytes;
+		moved += bytes;
 	}
 	return moved;
 }

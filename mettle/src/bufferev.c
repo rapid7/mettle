@@ -377,6 +377,8 @@ struct bufferev * bufferev_new(struct ev_loop *loop)
 	if (!be) {
 		return NULL;
 	}
+	be->loop = loop;
+	be->sock = -1;
 
 	be->rx_queue = buffer_queue_new();
 	if (be->rx_queue == NULL) {
@@ -387,8 +389,6 @@ struct bufferev * bufferev_new(struct ev_loop *loop)
 	if (be->tx_queue == NULL) {
 		goto err;
 	}
-
-	be->loop = loop;
 
 	return be;
 

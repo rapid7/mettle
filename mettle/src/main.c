@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <getopt.h>
+#include <errno.h>
 #include <libgen.h>
 #include <signal.h>
 #include <stdint.h>
@@ -454,8 +455,10 @@ static int parse_config_block(struct mettle *m)
 		tc->c2_get = parse_c2_verb_group(group, TLV_TYPE_C2_GET);
 		tc->c2_post = parse_c2_verb_group(group, TLV_TYPE_C2_POST);
 
-		c2_add_transport_uri_config(c2, url, tc);
-		transports_added++;
+		if (c2_add_transport_uri_config(c2, url, tc) == 0)
+			transports_added++;
+		else
+			c2_transport_config_free(tc);
 		tlv_packet_free(group);
 	}
 
@@ -510,6 +513,13 @@ int main(int argc, char * argv[])
 {
 	int flags = 0;
 	__progname = get_progname(argv[0]);
+	bool injected = argc >= 2 && argv[0] && !strcmp(argv[0], "m");
+	if (injected)
+		flags |= PAYLOAD_INJECTED;
+#ifdef METTLE_CAN_MIGRATE
+	const struct migrate_channel *migration = injected && argc == 3 ?
+		(const struct migrate_channel *)argv[2] : NULL;
+#endif
 
 	/*
 	 * Disable SIGPIPE process aborts.
@@ -522,6 +532,9 @@ int main(int argc, char * argv[])
 	struct mettle *m = mettle();
 	if (m == NULL) {
 		log_error("could not initialize");
+#ifdef METTLE_CAN_MIGRATE
+		migrate_child_failed(migration, ENOMEM);
+#endif
 		return 1;
 	}
 
@@ -531,21 +544,23 @@ int main(int argc, char * argv[])
 	 */
 	if (parse_config_block(m) == 0) {
 		log_info("loaded configuration from TLV config block");
-	} else if (argv[0] != NULL && strcmp(argv[0], "m") == 0) {
+	} else if (injected) {
 		/*
 		 * Check to see if we were injected by metasploit
 		 */
-		flags |= PAYLOAD_INJECTED;
-
 		/*
 		 * There is a fd sitting here, trust me
 		 */
 		int fd = (int)((long *)argv)[1];
-		char *uri;
-		if (asprintf(&uri, "fd://%d", fd) > 0) {
+		char *uri = NULL;
+		if (fd >= 0 && asprintf(&uri, "fd://%d", fd) > 0) {
 			struct c2 *c2 = mettle_get_c2(m);
-			c2_add_transport_uri(c2, uri);
+			int rc = c2_add_transport_uri(c2, uri);
 			free(uri);
+			if (rc < 0)
+				goto injected_failed;
+		} else {
+			goto injected_failed;
 		}
 		parse_default_args(m, flags);
 	} else {
@@ -569,9 +584,21 @@ int main(int argc, char * argv[])
 	/*
 	 * Start mettle and event loop
 	 */
-	mettle_start(m);
+	int rc;
+#ifdef METTLE_CAN_MIGRATE
+	rc = migration ? mettle_start_migration(m, migration) : mettle_start(m);
+#else
+	rc = mettle_start(m);
+#endif
 
 	mettle_free(m);
 
-	return 0;
+	return rc < 0 ? 1 : 0;
+
+injected_failed:
+#ifdef METTLE_CAN_MIGRATE
+	migrate_child_failed(migration, errno ? errno : EINVAL);
+#endif
+	mettle_free(m);
+	return 1;
 }
