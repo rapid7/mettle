@@ -39,7 +39,7 @@ static void migrate_break_cb(struct c2 *c2, void *arg)
 static struct tlv_packet *core_migrate(struct tlv_handler_ctx *ctx)
 {
 	uint32_t pid, arch, technique;
-	size_t payload_len, stub_len;
+	size_t payload_len = 0, stub_len = 0;
 	struct mettle *m = ctx->arg;
 	struct c2 *c2 = mettle_get_c2(m);
 	struct tlv_dispatcher *td = ctx->td;
@@ -56,7 +56,9 @@ static struct tlv_packet *core_migrate(struct tlv_handler_ctx *ctx)
 		TLV_TYPE_MIGRATE_PAYLOAD, &payload_len);
 	const void *stub = tlv_packet_get_raw(ctx->req,
 		TLV_TYPE_MIGRATE_STUB, &stub_len);
-	if (!payload || !payload_len || !stub || !stub_len)
+	if (!payload || !payload_len)
+		return tlv_packet_response_result(ctx, TLV_RESULT_FAILURE);
+	if (!stub || !stub_len)
 		return tlv_packet_response_result(ctx, TLV_RESULT_FAILURE);
 
 	struct tlv_packet *response = tlv_packet_response_result(ctx, TLV_RESULT_SUCCESS);
