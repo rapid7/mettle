@@ -57,6 +57,15 @@ void bufferev_set_cbs(struct bufferev *be,
 	be->cb_arg = cb_arg;
 }
 
+int bufferev_get_socket_fd(struct bufferev *be)
+{
+	if (be == NULL) {
+		return -1;
+	}
+	return be->sock;
+}
+
+
 struct buffer_queue * bufferev_rx_queue(struct bufferev *be)
 {
 	return be->rx_queue;
@@ -368,6 +377,8 @@ struct bufferev * bufferev_new(struct ev_loop *loop)
 	if (!be) {
 		return NULL;
 	}
+	be->loop = loop;
+	be->sock = -1;
 
 	be->rx_queue = buffer_queue_new();
 	if (be->rx_queue == NULL) {
@@ -378,8 +389,6 @@ struct bufferev * bufferev_new(struct ev_loop *loop)
 	if (be->tx_queue == NULL) {
 		goto err;
 	}
-
-	be->loop = loop;
 
 	return be;
 

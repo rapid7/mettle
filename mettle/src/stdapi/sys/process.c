@@ -14,6 +14,49 @@
 #include "process.h"
 #include "permission.h"
 
+#ifdef __linux__
+#include <elf.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+/* Sigar's machine-only labels do not distinguish MIPS byte order or ABI.
+ * Read the ELF identification bytes so process selection can reject a
+ * different architecture before the native injector touches the target. */
+static const char *linux_process_arch(sigar_pid_t pid, const char *fallback)
+{
+	char path[64];
+	unsigned char header[52];
+	snprintf(path, sizeof(path), "/proc/%lu/exe", (unsigned long)pid);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return fallback;
+	ssize_t length = read(fd, header, sizeof(header));
+	close(fd);
+	if (length != sizeof(header) || memcmp(header, ELFMAG, SELFMAG))
+		return fallback;
+	int little = header[EI_DATA] == ELFDATA2LSB;
+	if (!little && header[EI_DATA] != ELFDATA2MSB)
+		return fallback;
+	unsigned int machine = little ? header[18] | (header[19] << 8) :
+		(header[18] << 8) | header[19];
+	if (machine == EM_ARM && header[EI_CLASS] == ELFCLASS32 && little)
+		return "armle";
+	if (machine == EM_AARCH64 && header[EI_CLASS] == ELFCLASS64 && little)
+		return "aarch64";
+	if (machine == EM_MIPS) {
+		if (header[EI_CLASS] == ELFCLASS64)
+			return little ? "mips64le" : "mips64";
+		if (header[EI_CLASS] == ELFCLASS32) {
+			unsigned int flags = little ? header[36] : header[39];
+			if (flags & 0x20) /* EF_MIPS_ABI2: n32 */
+				return "mipsn32";
+			return little ? "mipsle" : "mipsbe";
+		}
+	}
+	return fallback;
+}
+#endif
+
 static struct tlv_packet *
 get_process_info(sigar_t *sigar, sigar_pid_t pid)
 {
@@ -60,7 +103,7 @@ get_process_info(sigar_t *sigar, sigar_pid_t pid)
 	 * the path data comes from another sigar struct; try to get it for each
 	 * process and add the data if it is available to us
 	 */
-	sigar_proc_exe_t procexe;
+	sigar_proc_exe_t procexe = {0};
 	status = sigar_proc_exe_get(sigar, pid, &procexe);
 	if (status == SIGAR_OK) {
 		p = tlv_packet_add_str(p, TLV_TYPE_PROCESS_PATH, procexe.name);
@@ -68,7 +111,11 @@ get_process_info(sigar_t *sigar, sigar_pid_t pid)
 		p = tlv_packet_add_str(p, TLV_TYPE_PROCESS_PATH, "");
 	}
 
+#ifdef __linux__
+	p = tlv_packet_add_str(p, TLV_TYPE_PROCESS_ARCH_NAME, linux_process_arch(pid, procexe.arch));
+#else
 	p = tlv_packet_add_str(p, TLV_TYPE_PROCESS_ARCH_NAME, procexe.arch);
+#endif
 
 	/*
 	 * the username data comes from another sigar struct; try to get it for each

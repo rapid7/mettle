@@ -39,11 +39,30 @@ struct http_ctx {
 	int first_packet;
 	int running;
 	bool online;
+	unsigned int pending_posts;
+	bool request_pending;
+};
+
+struct http_post {
+	struct http_ctx *ctx;
+	size_t body_len;
 };
 
 static int add_header(struct http_ctx *ctx, const char *header);
 static void reset_profile_headers(struct http_ctx *ctx);
 static void http_ctx_free(struct http_ctx *ctx);
+
+static int http_transport_egress_pending(struct c2_transport *t)
+{
+	struct http_ctx *ctx = c2_transport_get_ctx(t);
+	return ctx && (buffer_queue_len(ctx->egress) || ctx->pending_posts);
+}
+
+static const char *http_transport_user_agent(struct c2_transport *t)
+{
+	struct http_ctx *ctx = c2_transport_get_ctx(t);
+	return ctx ? ctx->data.ua : NULL;
+}
 
 /*
  * Base64URL encode: uses -_ instead of +/, no padding. Output is
@@ -266,10 +285,22 @@ static char *build_profile_url(const char *base_uri, struct c2_verb_config *vc, 
 static void *decode_response_with_profile(struct buffer_queue *response_q,
 	struct c2_verb_config *vc, size_t *out_len);
 
-static void patch_uuid(struct http_ctx *ctx, struct buffer_queue *q)
+static bool patch_uuid(struct http_ctx *ctx, struct buffer_queue *q)
 {
 	struct c2_transport_config *tc = c2_transport_get_config(ctx->t);
 	struct c2_verb_config *get_profile = tc ? tc->c2_get : NULL;
+	bool patched = false;
+	size_t raw_len = buffer_queue_len(q);
+	void *raw = malloc(raw_len);
+	struct buffer_queue *copy = buffer_queue_new();
+	if (!raw || !copy || buffer_queue_copy(q, raw, raw_len) != raw_len ||
+		buffer_queue_add(copy, raw, raw_len) < 0) {
+		free(raw);
+		if (copy)
+			buffer_queue_free(copy);
+		return false;
+	}
+	free(raw);
 
 	/*
 	 * The framework wraps the patch-uuid response via the GET profile's
@@ -277,15 +308,16 @@ static void patch_uuid(struct http_ctx *ctx, struct buffer_queue *q)
 	 * same profile before parsing the TLV.
 	 */
 	size_t decoded_len = 0;
-	void *decoded = decode_response_with_profile(q, get_profile, &decoded_len);
+	void *decoded = decode_response_with_profile(copy, get_profile, &decoded_len);
+	buffer_queue_free(copy);
 	if (!decoded) {
-		return;
+		return false;
 	}
 
 	struct buffer_queue *decoded_q = buffer_queue_new();
 	if (!decoded_q) {
 		free(decoded);
-		return;
+		return false;
 	}
 	buffer_queue_add(decoded_q, decoded, decoded_len);
 	free(decoded);
@@ -299,12 +331,18 @@ static void patch_uuid(struct http_ctx *ctx, struct buffer_queue *q)
 		if (command_id == COMMAND_ID_CORE_PATCH_UUID) {
 			const char *new_uuid = tlv_packet_get_str(request, TLV_TYPE_C2_UUID);
 			if (new_uuid && tc) {
-				free(tc->c2_uuid);
-				tc->c2_uuid = strdup(new_uuid);
+				char *uuid = strdup(new_uuid);
+				if (uuid) {
+					free(tc->c2_uuid);
+					tc->c2_uuid = uuid;
+					buffer_queue_drain(q, raw_len);
+					patched = true;
+				}
 			}
 		}
 		tlv_packet_free(request);
 	}
+	return patched;
 }
 
 /*
@@ -413,6 +451,11 @@ static void *encode_egress_with_profile(void *data, size_t data_len,
 static void http_poll_cb(struct http_conn *conn, void *arg)
 {
 	struct http_ctx *ctx = arg;
+	ctx->request_pending = false;
+	if (!ctx->t) {
+		http_ctx_free(ctx);
+		return;
+	}
 
 	int code = http_conn_response_code(conn);
 
@@ -432,19 +475,17 @@ static void http_poll_cb(struct http_conn *conn, void *arg)
 	if (code == 200) {
 		struct buffer_queue *q = http_conn_response_queue(conn);
 		if (ctx->first_packet) {
-			patch_uuid(ctx, q);
+			got_command = patch_uuid(ctx, q);
 			ctx->first_packet = 0;
+		}
+		if (buffer_queue_len(ctx->egress) > 0) {
 			got_command = true;
-		} else {
-			if (buffer_queue_len(ctx->egress) > 0) {
-				got_command = true;
-			}
-			if (buffer_queue_len(q) > 0) {
-				got_command = true;
-				struct c2_transport_config *tc = c2_transport_get_config(ctx->t);
-				struct c2_verb_config *get_profile = tc ? tc->c2_get : NULL;
-				process_response_with_profile(ctx, q, get_profile);
-			}
+		}
+		if (buffer_queue_len(q) > 0) {
+			got_command = true;
+			struct c2_transport_config *tc = c2_transport_get_config(ctx->t);
+			struct c2_verb_config *get_profile = tc ? tc->c2_get : NULL;
+			process_response_with_profile(ctx, q, get_profile);
 		}
 	}
 	if(ctx->online) {
@@ -502,25 +543,58 @@ static void add_profile_headers(struct http_ctx *ctx, struct c2_verb_config *vc)
 	free(rendered);
 }
 
+static void http_post_cb(struct http_conn *conn, void *arg)
+{
+	struct http_post *post = arg;
+	struct http_ctx *ctx = post->ctx;
+	if (!ctx->t) {
+		free(post);
+		http_ctx_free(ctx);
+		return;
+	}
+	int code = http_conn_response_code(conn);
+	ctx->pending_posts--;
+	if (code >= 200 && code < 300)
+		buffer_queue_drain(ctx->egress, post->body_len);
+	free(post);
+	http_poll_cb(conn, ctx);
+	if (!ctx->running)
+		c2_transport_requeue_egress(ctx->t, ctx->egress);
+	c2_transport_egress_complete(ctx->t);
+}
+
 static void http_poll_timer_cb(struct ev_loop *loop, struct ev_timer *w, int revents)
 {
 	struct http_ctx *ctx = w->data;
-	bool sent = false;
+	/* Each completion schedules the next request. A repeating libev timer
+	 * otherwise starts overlapping GETs while a slow request is in flight. */
+	ev_timer_stop(loop, &ctx->poll_timer);
+	if (!ctx->running || ctx->request_pending)
+		return;
 
 	struct c2_transport_config *tc = c2_transport_get_config(ctx->t);
 	struct c2_verb_config *post_profile = tc ? tc->c2_post : NULL;
 	struct c2_verb_config *get_profile = tc ? tc->c2_get : NULL;
 
-	while (buffer_queue_len(ctx->egress) > 0) {
-		ctx->data.content = buffer_queue_remove_msg(ctx->egress, &ctx->data.content_len);
-
-		if (post_profile) {
-			size_t encoded_len = 0;
-			void *encoded = encode_egress_with_profile(
-				ctx->data.content, ctx->data.content_len,
-				post_profile, &encoded_len);
-			ctx->data.content = encoded;
-			ctx->data.content_len = encoded_len;
+	if (buffer_queue_len(ctx->egress) > 0) {
+		struct http_post *post = calloc(1, sizeof(*post));
+		if (!post)
+			goto retry;
+		post->ctx = ctx;
+		/* Retain the head until it succeeds, preserving response order and
+		 * allowing allocation/submission failures to retry without requeueing. */
+		void *body = buffer_queue_peek_msg(ctx->egress, &post->body_len);
+		void *copy = malloc(post->body_len);
+		if (!copy) {
+			free(post);
+			goto retry;
+		}
+		memcpy(copy, body, post->body_len);
+		ctx->data.content = encode_egress_with_profile(copy, post->body_len,
+			post_profile, &ctx->data.content_len);
+		if (!ctx->data.content) {
+			free(post);
+			goto retry;
 		}
 
 		char *uuid = get_transport_uuid(ctx);
@@ -528,24 +602,42 @@ static void http_poll_timer_cb(struct ev_loop *loop, struct ev_timer *w, int rev
 		free(uuid);
 		add_profile_headers(ctx, post_profile);
 
-		http_request(post_url ? post_url : ctx->uri, http_request_post,
-				http_poll_cb, ctx, &ctx->data, &ctx->opts);
+		ctx->pending_posts++;
+		ctx->request_pending = true;
+		int rc = http_request(post_url ? post_url : ctx->uri, http_request_post,
+				http_post_cb, post, &ctx->data, &ctx->opts);
 		free(post_url);
+		free(ctx->data.content);
 		ctx->data.content_len = 0;
 		ctx->data.content = NULL;
-		sent = true;
+		if (rc < 0) {
+			ctx->pending_posts--;
+			ctx->request_pending = false;
+			free(post);
+			goto retry;
+		}
+		return;
 	}
 
-	if (!sent) {
+	{
 		char *uuid = get_transport_uuid(ctx);
 		char *get_url = build_profile_url(ctx->uri, get_profile, uuid);
 		free(uuid);
 		add_profile_headers(ctx, get_profile);
 
-		http_request(get_url ? get_url : ctx->uri, http_request_get,
+		ctx->request_pending = true;
+		int rc = http_request(get_url ? get_url : ctx->uri, http_request_get,
 				http_poll_cb, ctx, &ctx->data, &ctx->opts);
 		free(get_url);
+		if (rc < 0) {
+			ctx->request_pending = false;
+			goto retry;
+		}
 	}
+	return;
+retry:
+	ctx->poll_timer.repeat = 1.0;
+	ev_timer_again(loop, &ctx->poll_timer);
 }
 
 static void http_ctx_free(struct http_ctx *ctx)
@@ -693,10 +785,12 @@ int http_transport_init(struct c2_transport *t)
 	}
 
 	/* Legacy: parse args after | in URI */
-	char *args = strchr(ctx->uri, '|');
-	if (args) {
-		*args = '\0';
-		if (strlen(++args)) {
+	const char *raw_args = c2_transport_args(t);
+	if (raw_args && *raw_args) {
+		char *args = strdup(raw_args);
+		if (!args)
+			goto err;
+		{
 			size_t argc = 0;
 			char **argv = argv_split(args, NULL, &argc);
 			for (size_t i = 0; i + 1 < argc && argv[i + 1]; i += 2) {
@@ -721,7 +815,9 @@ int http_transport_init(struct c2_transport *t)
 					add_header(ctx, argv[i + 1]);
 				}
 			}
+			free(argv);
 		}
+		free(args);
 	}
 
 	ctx->data.headers = ctx->headers;
@@ -762,15 +858,24 @@ void http_transport_egress(struct c2_transport *t, struct buffer_queue *egress)
 void http_transport_stop(struct c2_transport *t)
 {
 	struct http_ctx *ctx = c2_transport_get_ctx(t);
-	if (ctx->running) {
-		ctx->running = 0;
-	}
+	ctx->running = 0;
+	ev_timer_stop(c2_transport_loop(t), &ctx->poll_timer);
+	/* A pending POST still owns the head until its result is known. */
+	if (!ctx->pending_posts)
+		c2_transport_requeue_egress(t, ctx->egress);
 }
 
 void http_transport_free(struct c2_transport *t)
 {
 	struct http_ctx *ctx = c2_transport_get_ctx(t);
-	buffer_queue_free(ctx->egress);
+	ev_timer_stop(c2_transport_loop(t), &ctx->poll_timer);
+	c2_transport_set_ctx(t, NULL);
+	ctx->running = 0;
+	ctx->t = NULL;
+	/* libeio owns any submitted request. Its callback releases the context
+	 * without touching the destroyed transport when that request finishes. */
+	if (!ctx->request_pending)
+		http_ctx_free(ctx);
 }
 
 void c2_register_http_transports(struct c2 *c2)
@@ -779,6 +884,8 @@ void c2_register_http_transports(struct c2 *c2)
 		.init = http_transport_init,
 		.start = http_transport_start,
 		.egress = http_transport_egress,
+		.egress_pending = http_transport_egress_pending,
+		.get_user_agent = http_transport_user_agent,
 		.stop = http_transport_stop,
 		.free = http_transport_free
 	};

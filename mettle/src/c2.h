@@ -71,6 +71,7 @@ int c2_close(struct c2 *c2);
 
 void c2_free(struct c2 *c2);
 
+
 #define C2_REACHABLE 0x01
 
 typedef void (*c2_data_cb)(struct c2 *c2, void *arg);
@@ -99,18 +100,26 @@ struct c2_transport_cbs {
 	int (*init)(struct c2_transport *t);
 	void (*start)(struct c2_transport *t);
 	void (*egress)(struct c2_transport *t, struct buffer_queue *egress);
+	int (*egress_pending)(struct c2_transport *t);
+	int (*get_socket_fd)(struct c2_transport *t);
+	const char *(*get_user_agent)(struct c2_transport *t);
 	void (*stop)(struct c2_transport *t);
 	void (*free)(struct c2_transport *t);
 };
+
+
 
 int c2_register_transport_type(struct c2 *c2, const char *proto,
 	struct c2_transport_cbs *cbs);
 
 struct c2_transport* c2_get_current_transport(struct c2 *c2);
+struct c2_transport* c2_get_next_transport(struct c2_transport *t);
 
 struct c2_transport_config * c2_transport_get_config(struct c2_transport *t);
 
 const char * c2_transport_uri(struct c2_transport *t);
+const char * c2_transport_ua(struct c2_transport *t);
+const char * c2_transport_args(struct c2_transport *t);
 const char * c2_transport_dest(struct c2_transport *t);
 struct ev_loop * c2_transport_loop(struct c2_transport *loop);
 
@@ -122,5 +131,12 @@ void c2_transport_unreachable(struct c2_transport *t);
 
 void c2_transport_ingress_buf(struct c2_transport *t, void *buf, size_t buflen);
 void c2_transport_ingress_queue(struct c2_transport *t, struct buffer_queue *src);
+void c2_transport_requeue_egress(struct c2_transport *t, struct buffer_queue *src);
 
+int c2_transport_get_socket_fd(struct c2_transport *t);
+
+int c2_transport_egress_pending(struct c2 *c2);
+/* Arm after queuing the final response. The callback may run synchronously. */
+void c2_when_egress_drained(struct c2 *c2, c2_data_cb cb, void *arg);
+void c2_transport_egress_complete(struct c2_transport *t);
 #endif

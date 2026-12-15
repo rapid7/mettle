@@ -87,6 +87,22 @@ void server_free(struct network_client_server *srv)
 	memset(srv, 0, sizeof(*srv));
 }
 
+struct bufferev * network_client_get_bufferev(struct network_client *nc)
+{
+	if (nc == NULL) {
+		return NULL;
+	}
+	return nc->be;
+}
+
+int network_client_get_socket_fd(struct network_client *nc)
+{
+	if (nc == NULL || nc->be == NULL) {
+		return -1;
+	}
+	return bufferev_get_socket_fd(nc->be);
+}
+
 int server_init(struct network_client_server *srv, const char *uri)
 {
 	int rc = -1;
@@ -396,48 +412,56 @@ on_resolve(struct eio_req *req)
 int network_client_add_tcp_sock(struct network_client *nc, int sock)
 {
 	log_info("Adding opened socket %d", sock);
-	nc->servers = reallocarray(nc->servers, nc->num_servers + 1,
-			sizeof(struct network_client_server));
-	if (nc->addrinfo) {
+	if (nc->be || nc->addrinfo || nc->num_servers) {
+		errno = EBUSY;
 		return -1;
 	}
-
-	struct network_client_server *srv = &nc->servers[nc->num_servers++];
-	memset(srv, 0, sizeof(struct network_client_server));
-
-	char service[7];
+	int type;
+	socklen_t type_len = sizeof(type);
 	struct sockaddr_storage addr;
 	socklen_t addr_len = sizeof(addr);
-	getpeername(sock, (struct sockaddr *)&addr, &addr_len);
-
-	srv->host = calloc(1, INET6_ADDRSTRLEN);
-	if (srv->host == NULL) {
-		log_error("Could not allocate host space");
+	if (getsockopt(sock, SOL_SOCKET, SO_TYPE, &type, &type_len) < 0 ||
+		getpeername(sock, (struct sockaddr *)&addr, &addr_len) < 0)
+		return -1;
+	if (type != SOCK_STREAM ||
+		(addr.ss_family != AF_INET && addr.ss_family != AF_INET6)) {
+		errno = EPROTOTYPE;
 		return -1;
 	}
 
+	char host[INET6_ADDRSTRLEN], service[7];
 	if (addr.ss_family == AF_INET) {
 		struct sockaddr_in *s = (struct sockaddr_in *)&addr;
-		inet_ntop(AF_INET, &s->sin_addr, srv->host, INET6_ADDRSTRLEN);
+		if (!inet_ntop(AF_INET, &s->sin_addr, host, sizeof(host)))
+			return -1;
 		snprintf(service, sizeof(service), "%d", ntohs(s->sin_port));
 	} else {
 		struct sockaddr_in6 *s = (struct sockaddr_in6 *)&addr;
-		inet_ntop(AF_INET6, &s->sin6_addr, srv->host, INET6_ADDRSTRLEN);
+		if (!inet_ntop(AF_INET6, &s->sin6_addr, host, sizeof(host)))
+			return -1;
 		snprintf(service, sizeof(service), "%d", ntohs(s->sin6_port));
 	}
 
-	srv->proto = network_proto_tcp;
-	srv->service = strdup(service);
-
-	if (nc->be == NULL) {
-		nc->be = bufferev_new(nc->loop);
-		if (nc->be) {
-			bufferev_set_cbs(nc->be, on_read, NULL, on_event, nc);
-			bufferev_connect_tcp_sock(nc->be, sock);
-			client_connected(nc);
-		}
+	struct network_client_server srv = {.proto = network_proto_tcp};
+	srv.host = strdup(host);
+	srv.service = strdup(service);
+	int uri_len = asprintf(&srv.uri, addr.ss_family == AF_INET6 ?
+		"tcp://[%s]:%s" : "tcp://%s:%s", host, service);
+	struct bufferev *be = bufferev_new(nc->loop);
+	struct network_client_server *servers = NULL;
+	if (srv.host && srv.service && uri_len >= 0 && be)
+		servers = reallocarray(nc->servers, 1, sizeof(*servers));
+	if (!servers) {
+		server_free(&srv);
+		bufferev_free(be);
+		return -1;
 	}
 
+	nc->servers = servers;
+	nc->servers[nc->num_servers++] = srv;
+	nc->be = be;
+	bufferev_set_cbs(be, on_read, NULL, on_event, nc);
+	bufferev_connect_tcp_sock(be, sock);
 	return 0;
 }
 

@@ -8,6 +8,7 @@
 #define _METTLE_H_
 
 #include "c2.h"
+#include "base_inject.h"
 #include "channel.h"
 #include "module.h"
 #include "process.h"
@@ -18,6 +19,9 @@
 struct mettle * mettle(void);
 
 int mettle_start(struct mettle *m);
+#ifdef METTLE_CAN_MIGRATE
+int mettle_start_migration(struct mettle *m, const struct migrate_channel *channel);
+#endif
 
 const char *mettle_get_fqdn(struct mettle *m);
 

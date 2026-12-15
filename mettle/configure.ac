@@ -69,6 +69,17 @@ AM_CONDITIONAL([HOST_APPLE],   [test x$HOST_OS = xios -o x$HOST_OS = xosx])
 AM_CONDITIONAL([HOST_LINUX],   [test x$HOST_OS = xlinux])
 AM_CONDITIONAL([HOST_WIN],     [test x$HOST_OS = xwin])
 
+save_CPPFLAGS="$CPPFLAGS"
+CPPFLAGS="$CPPFLAGS -I$srcdir/src"
+AC_MSG_CHECKING([for a supported Linux migration ABI])
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include "base_inject.h"
+#ifndef METTLE_CAN_MIGRATE
+#error Unsupported migration ABI
+#endif]], [[]])], [HAVE_LINUX_MIGRATE=yes], [HAVE_LINUX_MIGRATE=no])
+AC_MSG_RESULT([$HAVE_LINUX_MIGRATE])
+CPPFLAGS="$save_CPPFLAGS"
+AM_CONDITIONAL([HAVE_LINUX_MIGRATE], [test x$HAVE_LINUX_MIGRATE = xyes])
+
 AM_CONDITIONAL([HAVE_REFLECT], [test x$HAVE_REFLECT = xyes])
 
 CHECK_LIBC_COMPAT

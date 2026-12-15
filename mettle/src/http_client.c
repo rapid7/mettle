@@ -324,6 +324,9 @@ int http_request(const char *url, enum http_request req,
 					conn->content_len = data->content_len;
 				}
 			}
+			if (data->content_len && conn->content == NULL) {
+				goto err;
+			}
 
 			if (conn->content) {
 				curl_easy_setopt(conn->easy_handle, CURLOPT_POSTFIELDS, conn->content);
@@ -376,7 +379,9 @@ int http_request(const char *url, enum http_request req,
 		curl_easy_setopt(conn->easy_handle, CURLOPT_HTTPHEADER, conn->request_headers);
 	}
 
-	eio_custom(request, 0, request_done, conn);
+	if (eio_custom(request, 0, request_done, conn) == NULL) {
+		goto err;
+	}
 
 	return 0;
 
