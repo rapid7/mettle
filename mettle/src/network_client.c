@@ -470,6 +470,11 @@ resolve(struct eio_req *req)
 	req->result = getaddrinfo(srv->host, srv->service, &hints, &nc->addrinfo);
 
 	if ((nc->src_addr || nc->src_port) && nc->src == NULL) {
+		/* without a source address, bind to any address and not to loopback */
+		hints.ai_flags = AI_PASSIVE;
+		if (nc->addrinfo) {
+			hints.ai_family = nc->addrinfo->ai_family;
+		}
 		if (nc->src_port > 0) {
 			char port_buf[6];
 			snprintf(port_buf, sizeof(port_buf), "%u", nc->src_port);
